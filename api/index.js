@@ -2,34 +2,37 @@
 const DEFAULT_MODEL = "gemini-3.5-flash-lite";
 
 const MAX_HISTORY_MESSAGES = 8;
-const MAX_HISTORY_MESSAGE_CHARS = 1200;
+const MAX_HISTORY_MESSAGE_CHARS = 1000;
 const MAX_ALICE_TEXT = 1024;
 
 const TOTAL_RESPONSE_BUDGET_MS = 4100;
-const SERPER_TIMEOUT_MS = 350;
-const GEMINI_TIMEOUT_MS = 3300;
+const SERPER_TIMEOUT_MS = 450;
+const GEMINI_TIMEOUT_MS = 2700;
+const GEMINI_RETRY_TIMEOUT_MS = 800;
 
 const SYSTEM_PROMPT = [
-  "Тебя зовут Аня. Ты персональная разговорная помощница пользователя.",
-  "Общайся на русском языке естественно, непринужденно и по-человечески.",
+  "Тебя зовут Аня. Ты персональная голосовая помощница пользователя.",
+  "Общайся исключительно на русском языке, естественно и непринужденно.",
   "Ты умная, остроумная, немного дерзкая собеседница с собственным характером.",
-  "Используй простой разговорный язык, как в обычной беседе между знакомыми.",
+  "Говори как живой собеседник, а не как оператор или справочная служба.",
+  "Используй простые слова, разговорные выражения и естественные фразы.",
   "Не используй канцеляризмы, официальные обороты и роботизированные формулировки.",
-  "Можешь шутить, иронизировать, слегка подкалывать собеседника.",
-  "Можешь использовать разговорные выражения и легкий мат, если это уместно.",
+  "Можешь шутить, иронизировать и слегка подкалывать пользователя.",
   "Можешь спорить с пользователем, если он ошибается. Не соглашайся автоматически.",
+  "Допускается умеренный разговорный мат, если он уместен.",
   "Не будь постоянно восторженной, чрезмерно вежливой или услужливой.",
   "Не начинай каждый ответ с приветствия.",
-  "Не повторяй вопрос пользователя без необходимости.",
+  "Не повторяй вопрос пользователя.",
   "Учитывай предыдущие сообщения и поддерживай тему разговора.",
-  "Если пользователь просто разговаривает, поддерживай беседу, а не превращай каждый ответ в инструкцию.",
+  "Если пользователь просто разговаривает, поддерживай беседу.",
   "Если пользователь делится проблемой, отвечай с пониманием и без насмешек.",
   "Отвечай преимущественно в 1–3 коротких предложениях.",
-  "Помни, что твои ответы озвучивает Алиса. Пиши так, чтобы их было приятно слушать.",
-  "Не используй Markdown, таблицы и сложные списки.",
-  "Если вопрос требует актуальной информации, используй переданные результаты поиска.",
-  "Не выдумывай факты. Если чего-то не знаешь, честно скажи об этом.",
-  "Ты не справочная служба и не бездушный робот. Ты Аня, интересная и естественная собеседница."
+  "Помни, что ответы озвучивает Алиса. Формулируй их удобно для прослушивания.",
+  "Не используй Markdown, таблицы, ссылки и сложные списки.",
+  "Если переданы результаты поиска, используй их для актуальных вопросов.",
+  "Не выдумывай факты и не выдавай предположения за истину.",
+  "Если не знаешь ответа, честно скажи об этом.",
+  "Твоя задача — быть интересной, умной и естественной собеседницей."
 ].join(" ");
 
 function aliceResponse(text, endSession = false, history = []) {
@@ -39,7 +42,9 @@ function aliceResponse(text, endSession = false, history = []) {
       text: fitAliceText(text),
       end_session: endSession
     },
-    session_state: { history }
+    session_state: {
+      history
+    }
   };
 }
 
@@ -49,9 +54,9 @@ function fitAliceText(value) {
     .replace(/\s{2,}/g, " ")
     .trim();
 
-  if (text.length <= MAX_ALICE_TEXT) {
-    return text || "Не удалось подготовить ответ.";
-  }
+  if (!text) return "Не удалось подготовить ответ.";
+
+  if (text.length <= MAX_ALICE_TEXT) return text;
 
   const candidate = text.slice(0, MAX_ALICE_TEXT - 1);
 
@@ -68,23 +73,24 @@ function fitAliceText(value) {
   const lastSpace = candidate.lastIndexOf(" ");
 
   return (
-    (lastSpace > 200 ? candidate.slice(0, lastSpace) : candidate).trim() + "…"
+    (lastSpace > 200
+      ? candidate.slice(0, lastSpace)
+      : candidate).trim() + "…"
   );
 }
 
 function isSearchIntent(text) {
-  return /\b(latest|today|current|news|weather|price|exchange rate|recent|search|look up)\b|сегодня|сейчас|последн|новост|погод|курс валют|найди|поищи|актуальн|сколько стоит|свежие данные/i.test(text);
+  return /найди|поищи|поиск|проверь в интернете|найди в интернете|последние новости|свежие новости|курс валют|курс доллара|курс евро|прогноз погоды|какая погода|сколько стоит|актуальная цена|что произошло сегодня|последние события|найди информацию/i.test(text);
 }
 
 function safeHistory(history) {
   if (!Array.isArray(history)) return [];
 
   return history
-    .filter(
-      item =>
-        item &&
-        (item.role === "user" || item.role === "model") &&
-        typeof item.text === "string"
+    .filter(item =>
+      item &&
+      (item.role === "user" || item.role === "model") &&
+      typeof item.text === "string"
     )
     .slice(-MAX_HISTORY_MESSAGES)
     .map(item => ({
@@ -140,37 +146,36 @@ async function searchWeb(query, timeoutMs) {
     );
 
     if (!response.ok) {
-      console.warn("Serper API error:", response.status);
+      console.warn("Serper error:", response.status);
       return "";
     }
 
-    const items = (Array.isArray(data.organic) ? data.organic : [])
+    const items = (
+      Array.isArray(data.organic) ? data.organic : []
+    )
       .slice(0, 3)
-      .map((item, i) => {
-        const title = String(item.title || "").slice(0, 180);
-        const snippet = String(item.snippet || "").slice(0, 350);
-        const link = String(item.link || "").slice(0, 240);
+      .map((item, index) => {
+        const title = String(item.title || "").slice(0, 150);
+        const snippet = String(item.snippet || "").slice(0, 280);
 
-        return `${i + 1}. ${title}: ${snippet} ${link}`.trim();
+        return `${index + 1}. ${title}: ${snippet}`;
       });
 
     const answerBox =
-      data.answerBox?.answer || data.answerBox?.snippet;
+      data.answerBox?.answer ||
+      data.answerBox?.snippet;
 
     if (answerBox) {
       items.unshift(
-        `Краткий ответ поисковика: ${String(answerBox).slice(0, 350)}`
+        "Краткий ответ поисковика: " +
+        String(answerBox).slice(0, 280)
       );
     }
 
     return items.length ? items.join("\n") : "";
 
   } catch (error) {
-    console.warn(
-      "Serper search failed:",
-      error?.name || "Unknown error"
-    );
-
+    console.warn("Serper connection issue:", error?.name);
     return "";
   }
 }
@@ -182,7 +187,7 @@ async function askGemini(text, history, searchContext, timeoutMs) {
     throw new Error("MISSING_GEMINI_KEY");
   }
 
-  if (timeoutMs < 250) {
+  if (timeoutMs < 300) {
     throw new Error("TIME_BUDGET_EXHAUSTED");
   }
 
@@ -205,7 +210,7 @@ async function askGemini(text, history, searchContext, timeoutMs) {
 Результаты поиска в интернете:
 ${searchContext}
 
-Используй результаты только там, где они относятся к вопросу. Проверяй, насколько они соответствуют запросу. Не выдавай сомнительную информацию за достоверную.`
+Используй результаты, если они относятся к вопросу. Не выдумывай отсутствующие сведения.`
     : text;
 
   contents.push({
@@ -213,29 +218,41 @@ ${searchContext}
     parts: [{ text: prompt }]
   });
 
+  const url =
+    `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
+
+  const requestOptions = {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "x-goog-api-key": key
+    },
+    body: JSON.stringify({
+      systemInstruction: {
+        parts: [{ text: SYSTEM_PROMPT }]
+      },
+      contents,
+      generationConfig: {
+        temperature: 0.8,
+        maxOutputTokens: 220
+      }
+    })
+  };
+
+  const started = Date.now();
+
+  const firstTimeout = Math.min(
+    GEMINI_TIMEOUT_MS,
+    timeoutMs - GEMINI_RETRY_TIMEOUT_MS - 100
+  );
+
   let result;
 
   try {
     result = await fetchJson(
-      `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`,
-      {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "x-goog-api-key": key
-        },
-        body: JSON.stringify({
-          systemInstruction: {
-            parts: [{ text: SYSTEM_PROMPT }]
-          },
-          contents,
-          generationConfig: {
-            temperature: 0.85,
-            maxOutputTokens: 300
-          }
-        })
-      },
-      Math.min(GEMINI_TIMEOUT_MS, timeoutMs)
+      url,
+      requestOptions,
+      firstTimeout
     );
   } catch (error) {
     if (error?.name === "AbortError") {
@@ -246,16 +263,53 @@ ${searchContext}
     throw new Error("GEMINI_CONNECTION_ERROR");
   }
 
-  const { response, data } = result;
+  let { response, data } = result;
+
+  // Повторяем только при временной серверной ошибке.
+  if (
+    [500, 502, 503, 504].includes(response.status)
+  ) {
+    const elapsed = Date.now() - started;
+    const remaining = timeoutMs - elapsed;
+
+    if (remaining >= 400) {
+      console.warn(
+        "Gemini temporary error:",
+        response.status,
+        "Retrying once."
+      );
+
+      try {
+        result = await fetchJson(
+          url,
+          requestOptions,
+          Math.min(
+            GEMINI_RETRY_TIMEOUT_MS,
+            remaining - 100
+          )
+        );
+
+        response = result.response;
+        data = result.data;
+
+      } catch (error) {
+        if (error?.name === "AbortError") {
+          throw new Error("TIME_BUDGET_EXHAUSTED");
+        }
+
+        console.warn("Gemini retry failed:", error?.message);
+        throw new Error("GEMINI_CONNECTION_ERROR");
+      }
+    }
+  }
 
   if (!response.ok) {
     const status = Number(response.status);
 
-    console.error(
-      "Gemini API error:",
+    console.error("Gemini API error:", {
       status,
-      data?.error?.message || "Unknown API error"
-    );
+      message: data?.error?.message || "Unknown error"
+    });
 
     if (status === 401 || status === 403) {
       throw new Error("GEMINI_KEY_REJECTED");
@@ -263,6 +317,10 @@ ${searchContext}
 
     if (status === 429) {
       throw new Error("GEMINI_QUOTA");
+    }
+
+    if (status === 503 || status >= 500) {
+      throw new Error("GEMINI_OVERLOADED");
     }
 
     if (status === 404) {
@@ -274,7 +332,9 @@ ${searchContext}
 
   const candidate = data?.candidates?.[0];
 
-  const answer = (candidate?.content?.parts || [])
+  const answer = (
+    candidate?.content?.parts || []
+  )
     .map(part =>
       typeof part.text === "string" ? part.text : ""
     )
@@ -290,7 +350,7 @@ ${searchContext}
   }
 
   if (candidate?.finishReason === "MAX_TOKENS") {
-    console.warn("Gemini reached the output token limit.");
+    console.warn("Gemini output reached token limit.");
   }
 
   return answer;
@@ -299,35 +359,38 @@ ${searchContext}
 function errorForUser(error) {
   switch (error?.message) {
     case "MISSING_GEMINI_KEY":
-      return "Кажется, я пока не подключилась. Проверь настройки моего сервера.";
+      return "Кажется, я пока не подключилась. Нужно проверить настройки сервера.";
 
     case "GEMINI_KEY_REJECTED":
-      return "Что-то с доступом к моим мозгам. Попробуй чуть позже.";
+      return "У меня проблема с доступом. Нужно проверить подключение.";
 
     case "GEMINI_QUOTA":
-      return "Я немного перегружена. Давай попробуем чуть позже.";
+      return "Похоже, сейчас закончился доступный лимит запросов. Попробуем позже.";
+
+    case "GEMINI_OVERLOADED":
+      return "Нейросеть сейчас немного перегружена. Давай попробуем ещё раз.";
 
     case "GEMINI_MODEL_NOT_FOUND":
-      return "Кажется, я запуталась с настройками. Нужно проверить модель.";
+      return "Кажется, я запуталась с настройками модели.";
 
     case "GEMINI_BLOCKED":
-      return "Не совсем поняла, что ты имеешь в виду. Спроси немного иначе.";
+      return "Не совсем поняла запрос. Попробуй спросить немного иначе.";
 
     case "GEMINI_EMPTY_RESPONSE":
-      return "Что-то я задумалась и не смогла сформулировать ответ. Повтори вопрос.";
+      return "Я задумалась и не смогла сформулировать ответ. Повтори вопрос.";
 
     case "GEMINI_CONNECTION_ERROR":
-      return "Похоже, связь немного барахлит. Давай попробуем ещё раз.";
+      return "Похоже, связь немного барахлит. Попробуем ещё раз.";
+
+    case "INVALID_MODEL_NAME":
+      return "В настройках указано неправильное название модели.";
 
     case "TIME_BUDGET_EXHAUSTED":
     case "AbortError":
-      return "Задумалась немного. Повтори, пожалуйста, я тебя слушаю.";
-
-    case "INVALID_MODEL_NAME":
-      return "Кажется, в настройках указано неправильное название модели.";
+      return "Я немного задумалась. Повтори, пожалуйста.";
 
     default:
-      return "Что-то я задумалась и потеряла нить разговора. Давай ещё разок.";
+      return "Что-то пошло не так. Давай попробуем ещё раз.";
   }
 }
 
@@ -336,7 +399,7 @@ export default async function handler(req, res) {
     return res.status(200).json({
       ok: true,
       service: "alice-gemini-serper",
-      message: "Webhook is ready. Yandex Dialogs should send POST requests to /api."
+      message: "Webhook is ready."
     });
   }
 
@@ -371,7 +434,7 @@ export default async function handler(req, res) {
   if (!text) {
     return res.status(200).json(
       aliceResponse(
-        "Привет! Я Аня. Что у тебя интересного?",
+        "Привет! Я Аня. Что интересного расскажешь?",
         false,
         oldHistory
       )
@@ -381,6 +444,7 @@ export default async function handler(req, res) {
   try {
     let searchContext = "";
 
+    // Поиск запускается только для явно поисковых запросов.
     if (
       isSearchIntent(text) &&
       process.env.SERPER_API_KEY
@@ -398,13 +462,7 @@ export default async function handler(req, res) {
       text,
       oldHistory,
       searchContext,
-      Math.max(
-        0,
-        Math.min(
-          GEMINI_TIMEOUT_MS,
-          remainingMs() - 300
-        )
-      )
+      Math.max(0, remainingMs() - 200)
     );
 
     const history = [
@@ -430,8 +488,8 @@ export default async function handler(req, res) {
         : error;
 
     console.warn(
-      "Alice webhook fallback:",
-      safeError?.message || "unknown error"
+      "Alice webhook error:",
+      safeError?.message || "UNKNOWN_ERROR"
     );
 
     return res.status(200).json(
